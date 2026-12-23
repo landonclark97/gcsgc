@@ -38,7 +38,7 @@ def eggbox_cost(q: np.ndarray) -> np.ndarray:
     return np.sin(q[..., 0]) * np.sin(q[..., 1]) + 1.25
 
 bounds = np.array([[-3.0, 3.0], [-3.0, 3.0]])
-collision_free_regions = [Polytope.from_aabb(bounds)]  # or IRIS-NP polytopes
+collision_free_regions = [Polytope.from_aabb(bounds)]  # or any collision-free polytopes
 
 # 1) Fit a ReLU MLP and decompose into exact affine-cost regions
 cost_net = CostNetwork.fit(eggbox_cost, bounds=bounds, hidden_sizes=(7, 7, 7))
