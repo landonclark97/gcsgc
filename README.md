@@ -6,7 +6,7 @@ A Python package and official codebase for the IEEE Transactions on Robotics (T-
 
 ## Method Overview
 
-1. **Exact ReLU linear-cost partitioning**: Approximate any nonconvex positive configuration cost $c(\mathbf{q}) > 0$ with a ReLU MLP and enumerate all exact affine-cost polytopes $\mathcal{H}_i$ via parallel `batch-lp` / HiGHS depth-first search with Chebyshev interior checks and witness reuse.
+1. **Exact ReLU linear-cost partitioning**: Approximate any nonconvex positive configuration cost $c(\mathbf{q}) > 0$ with a ReLU MLP and enumerate all exact affine-cost polytopes $\mathcal{H}_i$ via incremental HiGHS LP depth-first search with Chebyshev interior checks and witness reuse.
 2. **Collision-free linear-cost graph**: Intersect $\mathcal{H}_i$ with collision-free polytopes $\mathcal{Q}_j$ and discover exact $(n-1)$-dimensional shared-facet vertices via canonical hyperplane-bucket adjacency, precomputing tight offline McCormick edge-cost bounds for all interior edges.
 3. **Offline representative graph (SLP)**: Minimize collective edge costs over all graph vertices via trust-region sequential linear programming (Eq. 29) to obtain heuristic edge costs.
 4. **Online graph preprocessing**: Given $(\mathbf{q}_s, \mathbf{q}_g)$, compute cost-to-go with zero-copy Dijkstra and sample $k$ acyclic directed paths within tolerance $\alpha \, C_{\min}$ (Eqs. 30–31) to remove cycles and high-cost branches.
