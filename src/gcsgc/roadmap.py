@@ -1,0 +1,418 @@
+"""GCSGC roadmap construction, offline SLP representative graph, and persistence."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import time
+from typing import Sequence
+
+import networkx as nx
+import numpy as np
+
+from .decomposition import LinearCostDecomposition, LinearCostRegion
+from .polytope import LinearOracle, Polytope, aabbs_overlap
+
+
+def edge_cost(q_start: np.ndarray, q_end: np.ndarray, p: np.ndarray, o: float) -> float:
+    """Exact closed-form integrated linear edge cost (Paper Eq. 15).
+
+    l_e(q_e, q'_e) = (0.5 * p^T (q_e + q'_e) + o) * ||q_e - q'_e||_2
+    """
+    qa = np.asarray(q_start, dtype=float)
+    qb = np.asarray(q_end, dtype=float)
+    p_arr = np.asarray(p, dtype=float)
+    dist = float(np.linalg.norm(qa - qb))
+    if dist == 0.0:
+        return 0.0
+    lin = 0.5 * float(p_arr @ (qa + qb)) + float(o)
+    return lin * dist
+
+
+@dataclass
+class CollisionFreeCostRegion:
+    """Intersection of a collision-free polytope Q_j and a linear-cost region H_i."""
+
+    polytope: Polytope  # exact Q_j ∩ H_i (strictly collision-free)
+    expanded_polytope: Polytope  # Q_j ∩ expand(H_i, eps) for non-degenerate vertex overlaps
+    p: np.ndarray  # (n,) linear cost gradient
+    o: float  # scalar cost offset
+    collision_region_idx: int
+    cost_region_idx: int
+
+    def cost(self, q: np.ndarray) -> float:
+        return float(self.p @ np.asarray(q, dtype=float) + self.o)
+
+
+@dataclass
+class GraphVertex:
+    """Vertex V_u formed by the intersection of two collision-free linear-cost regions."""
+
+    vertex_id: int
+    polytope: Polytope
+    center: np.ndarray
+    parent_regions: tuple[int, int]
+
+
+@dataclass
+class GCSGCRoadmap:
+    """Offline Graph of Convex Sets with General Costs roadmap + representative graph."""
+
+    dim: int
+    regions: list[CollisionFreeCostRegion]
+    vertices: list[GraphVertex]
+    graph: nx.Graph
+    region_vertices: dict[int, list[int]]
+    rep_points: np.ndarray | None = None
+    stats: dict = field(default_factory=dict)
+
+    @property
+    def num_regions(self) -> int:
+        return len(self.regions)
+
+    @property
+    def num_vertices(self) -> int:
+        return len(self.vertices)
+
+    @property
+    def num_edges(self) -> int:
+        return int(self.graph.number_of_edges())
+
+    @classmethod
+    def build(
+        cls,
+        collision_free_regions: Sequence[Polytope],
+        cost_regions: LinearCostDecomposition | Sequence[LinearCostRegion],
+        *,
+        facet_expansion: float = 1e-4,
+        interior_tolerance: float = 1e-9,
+        prune_redundant: bool = False,
+    ) -> "GCSGCRoadmap":
+        """Build the collision-free linear-cost GCS graph (Paper Section III-C).
+
+        Only linear-cost hyperplanes are expanded by `facet_expansion`; collision-free
+        constraints remain unexpanded so every vertex is strictly collision-free.
+        """
+        started = time.perf_counter()
+        cf_list = list(collision_free_regions)
+        cost_list = list(cost_regions.regions if isinstance(cost_regions, LinearCostDecomposition) else cost_regions)
+        if not cf_list:
+            raise ValueError("collision_free_regions must be non-empty")
+        if not cost_list:
+            raise ValueError("cost_regions must be non-empty")
+
+        dim = cf_list[0].dim
+        for poly in cf_list:
+            if poly.dim != dim:
+                raise ValueError("All collision-free polytopes must share the same dimension")
+        for cr in cost_list:
+            if cr.polytope.dim != dim:
+                raise ValueError("All linear-cost regions must match collision-free dimension")
+        if facet_expansion < 0.0:
+            raise ValueError("facet_expansion must be non-negative")
+
+        # Precompute AABBs for fast rejection
+        cf_aabbs = [p.aabb() for p in cf_list]
+        cost_aabbs = [cr.polytope.aabb() for cr in cost_list]
+
+        # Step 1: Collision-free linear-cost regions R_m = Q_j ∩ H_i
+        regions: list[CollisionFreeCostRegion] = []
+        region_exp_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+        for j, q_poly in enumerate(cf_list):
+            for i, cr in enumerate(cost_list):
+                if not aabbs_overlap(cf_aabbs[j], cost_aabbs[i]):
+                    continue
+                exact_poly = q_poly.intersect(cr.polytope)
+                if exact_poly.is_empty(tol=interior_tolerance):
+                    continue
+                if prune_redundant:
+                    exact_poly = exact_poly.prune_redundant()
+                if facet_expansion > 0.0:
+                    exp_poly = q_poly.intersect(cr.polytope.expand(facet_expansion))
+                    if prune_redundant:
+                        exp_poly = exp_poly.prune_redundant()
+                else:
+                    exp_poly = exact_poly
+                regions.append(
+                    CollisionFreeCostRegion(
+                        polytope=exact_poly,
+                        expanded_polytope=exp_poly,
+                        p=cr.p.copy(),
+                        o=float(cr.o),
+                        collision_region_idx=j,
+                        cost_region_idx=i,
+                    )
+                )
+                region_exp_aabbs.append(exp_poly.aabb())
+
+        if not regions:
+            raise ValueError("No non-empty intersections between collision-free and linear-cost regions")
+
+        # Step 2: Vertices V_u = R_a ∩ R_b (using expanded linear-cost facets for full-dim volume)
+        vertices: list[GraphVertex] = []
+        region_vertices: dict[int, list[int]] = {r: [] for r in range(len(regions))}
+        vertex_radius_tol = 1e-11 if facet_expansion > 0.0 else 0.0
+
+        for a in range(len(regions)):
+            for b in range(a + 1, len(regions)):
+                if not aabbs_overlap(region_exp_aabbs[a], region_exp_aabbs[b]):
+                    continue
+                v_poly = regions[a].expanded_polytope.intersect(regions[b].expanded_polytope)
+                center, radius = v_poly.chebyshev_center()
+                if center is None:
+                    continue
+                if vertex_radius_tol > 0.0 and radius <= vertex_radius_tol:
+                    continue
+                if prune_redundant:
+                    v_poly = v_poly.prune_redundant()
+                    center, _ = v_poly.chebyshev_center()
+                    if center is None:
+                        continue
+                vid = len(vertices)
+                vertices.append(GraphVertex(vid, v_poly, center, (a, b)))
+                region_vertices[a].append(vid)
+                region_vertices[b].append(vid)
+
+        # Step 3: Edges connect vertices belonging to the same collision-free linear-cost region
+        graph = nx.Graph()
+        for v in vertices:
+            graph.add_node(v.vertex_id)
+
+        for r_idx, v_list in region_vertices.items():
+            reg = regions[r_idx]
+            for idx_a in range(len(v_list)):
+                u = v_list[idx_a]
+                for idx_b in range(idx_a + 1, len(v_list)):
+                    v = v_list[idx_b]
+                    w = max(0.0, edge_cost(vertices[u].center, vertices[v].center, reg.p, reg.o))
+                    if graph.has_edge(u, v):
+                        if w < graph[u][v]["rep_cost"]:
+                            graph[u][v].update(region_idx=r_idx, p=reg.p.copy(), o=float(reg.o), rep_cost=w)
+                    else:
+                        graph.add_edge(u, v, region_idx=r_idx, p=reg.p.copy(), o=float(reg.o), rep_cost=w)
+
+        rep_points = np.array([v.center for v in vertices], dtype=float) if vertices else np.empty((0, dim), dtype=float)
+        stats = {
+            "build_seconds": time.perf_counter() - started,
+            "num_collision_free_regions": len(cf_list),
+            "num_cost_regions": len(cost_list),
+            "num_cf_cost_regions": len(regions),
+            "num_vertices": len(vertices),
+            "num_edges": graph.number_of_edges(),
+            "facet_expansion": facet_expansion,
+            "rep_graph_optimized": False,
+        }
+        return cls(dim, regions, vertices, graph, region_vertices, rep_points=rep_points, stats=stats)
+
+    def compute_representative_graph(
+        self,
+        *,
+        max_iters: int = 40,
+        initial_step: float = 0.5,
+        tol: float = 1e-4,
+        eps_norm: float = 1e-9,
+    ) -> np.ndarray:
+        """Optimize vertex representative points via trust-region SLP (Paper Section IV-B, Eq. 29).
+
+        Minimizes sum_{(u,v) in E} l_e(q_u, q_v) subject to q_u in V_u. Because the
+        linearized SLP subproblem separates across vertices, each iteration solves
+        independent n-D HiGHS LPs with trust-region box bounds and backtracking line search.
+        """
+        started = time.perf_counter()
+        n_v = self.num_vertices
+        if n_v == 0 or self.num_edges == 0:
+            self.stats["rep_graph_seconds"] = 0.0
+            self.stats["rep_graph_optimized"] = True
+            return np.empty((0, self.dim), dtype=float)
+
+        pts = np.array([v.center for v in self.vertices], dtype=float)
+        edges = list(self.graph.edges(data=True))
+        u_idx = np.array([e[0] for e in edges], dtype=np.int64)
+        v_idx = np.array([e[1] for e in edges], dtype=np.int64)
+        p_mat = np.array([e[2]["p"] for e in edges], dtype=float)
+        o_vec = np.array([e[2]["o"] for e in edges], dtype=float)
+
+        oracles = [LinearOracle(v.polytope.A, v.polytope.b) for v in self.vertices]
+
+        def total_cost_and_grad(Q: np.ndarray) -> tuple[float, np.ndarray]:
+            qa = Q[u_idx]
+            qb = Q[v_idx]
+            diff = qa - qb
+            dist = np.linalg.norm(diff, axis=1)
+            f_val = 0.5 * np.einsum("ij,ij->i", p_mat, qa + qb) + o_vec
+            total = float(np.sum(f_val * dist))
+
+            unit_dir = diff / np.maximum(dist[:, None], eps_norm)
+            term_lin = 0.5 * dist[:, None] * p_mat
+            term_dir = f_val[:, None] * unit_dir
+            g_u = term_lin + term_dir
+            g_v = term_lin - term_dir
+
+            grad = np.zeros_like(Q)
+            np.add.at(grad, u_idx, g_u)
+            np.add.at(grad, v_idx, g_v)
+            return total, grad
+
+        def total_cost_only(Q: np.ndarray) -> float:
+            qa = Q[u_idx]
+            qb = Q[v_idx]
+            dist = np.linalg.norm(qa - qb, axis=1)
+            f_val = 0.5 * np.einsum("ij,ij->i", p_mat, qa + qb) + o_vec
+            return float(np.sum(f_val * dist))
+
+        curr_obj, grad = total_cost_and_grad(pts)
+        init_obj = curr_obj
+        step = float(initial_step)
+        iters_run = 0
+
+        for it in range(max_iters):
+            iters_run = it + 1
+            cand = pts.copy()
+            for idx, oracle in enumerate(oracles):
+                if not np.any(grad[idx]):
+                    continue
+                oracle.set_box_bounds(pts[idx] - step, pts[idx] + step)
+                sol = oracle.solve(grad[idx])
+                if sol is not None:
+                    cand[idx] = sol
+
+            # Backtracking line search along the feasible SLP direction (convexity preserves feasibility)
+            accepted = False
+            best_obj = curr_obj
+            best_pts = pts
+            for frac in (1.0, 0.5, 0.25, 0.1):
+                trial = pts + frac * (cand - pts)
+                trial_obj = total_cost_only(trial)
+                if trial_obj < best_obj - 1e-12:
+                    best_obj = trial_obj
+                    best_pts = trial
+                    accepted = True
+                    break
+
+            if accepted:
+                rel_improv = (curr_obj - best_obj) / max(abs(curr_obj), 1e-9)
+                pts = best_pts
+                curr_obj, grad = total_cost_and_grad(pts)
+                step = min(initial_step * 2.0, step * 1.2)
+                if rel_improv < tol:
+                    break
+            else:
+                step *= 0.5
+                if step < 1e-6:
+                    break
+
+        self.rep_points = pts
+        for u, v, data in self.graph.edges(data=True):
+            data["rep_cost"] = max(0.0, edge_cost(pts[u], pts[v], data["p"], data["o"]))
+
+        self.stats.update(
+            rep_graph_seconds=time.perf_counter() - started,
+            rep_graph_optimized=True,
+            rep_graph_iters=iters_run,
+            rep_graph_initial_obj=init_obj,
+            rep_graph_final_obj=curr_obj,
+        )
+        return pts.copy()
+
+    def save(self, path: str | Path) -> None:
+        """Persist roadmap regions, vertices, edges, and representative points to a compressed .npz file."""
+        arrays: dict[str, np.ndarray] = {}
+        reg_meta = []
+        for idx, r in enumerate(self.regions):
+            arrays[f"reg_A_{idx}"] = r.polytope.A
+            arrays[f"reg_b_{idx}"] = r.polytope.b
+            arrays[f"reg_eA_{idx}"] = r.expanded_polytope.A
+            arrays[f"reg_eb_{idx}"] = r.expanded_polytope.b
+            arrays[f"reg_p_{idx}"] = r.p
+            reg_meta.append(
+                {
+                    "o": float(r.o),
+                    "collision_region_idx": int(r.collision_region_idx),
+                    "cost_region_idx": int(r.cost_region_idx),
+                }
+            )
+
+        vert_meta = []
+        for idx, v in enumerate(self.vertices):
+            arrays[f"vert_A_{idx}"] = v.polytope.A
+            arrays[f"vert_b_{idx}"] = v.polytope.b
+            arrays[f"vert_c_{idx}"] = v.center
+            vert_meta.append({"parent_regions": [int(v.parent_regions[0]), int(v.parent_regions[1])]})
+
+        edges_meta = [
+            {
+                "u": int(u),
+                "v": int(v),
+                "region_idx": int(d["region_idx"]),
+                "rep_cost": float(d["rep_cost"]),
+            }
+            for u, v, d in self.graph.edges(data=True)
+        ]
+
+        if self.rep_points is not None:
+            arrays["rep_points"] = self.rep_points
+
+        meta = {
+            "version": 1,
+            "dim": int(self.dim),
+            "regions": reg_meta,
+            "vertices": vert_meta,
+            "edges": edges_meta,
+            "region_vertices": {str(k): [int(x) for x in v] for k, v in self.region_vertices.items()},
+            "stats": self.stats,
+        }
+        arrays["metadata_json"] = np.array(json.dumps(meta))
+        np.savez_compressed(path, **arrays)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "GCSGCRoadmap":
+        """Load a roadmap previously saved with `GCSGCRoadmap.save()`."""
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["metadata_json"].item()))
+            if meta.get("version") != 1:
+                raise ValueError(f"Unsupported roadmap version: {meta.get('version')}")
+            dim = int(meta["dim"])
+
+            regions: list[CollisionFreeCostRegion] = []
+            for idx, rm in enumerate(meta["regions"]):
+                regions.append(
+                    CollisionFreeCostRegion(
+                        polytope=Polytope(data[f"reg_A_{idx}"], data[f"reg_b_{idx}"]),
+                        expanded_polytope=Polytope(data[f"reg_eA_{idx}"], data[f"reg_eb_{idx}"]),
+                        p=data[f"reg_p_{idx}"],
+                        o=float(rm["o"]),
+                        collision_region_idx=int(rm["collision_region_idx"]),
+                        cost_region_idx=int(rm["cost_region_idx"]),
+                    )
+                )
+
+            vertices: list[GraphVertex] = []
+            for idx, vm in enumerate(meta["vertices"]):
+                pr = vm["parent_regions"]
+                vertices.append(
+                    GraphVertex(
+                        vertex_id=idx,
+                        polytope=Polytope(data[f"vert_A_{idx}"], data[f"vert_b_{idx}"]),
+                        center=data[f"vert_c_{idx}"],
+                        parent_regions=(int(pr[0]), int(pr[1])),
+                    )
+                )
+
+            graph = nx.Graph()
+            for v in vertices:
+                graph.add_node(v.vertex_id)
+            for em in meta["edges"]:
+                r_idx = int(em["region_idx"])
+                reg = regions[r_idx]
+                graph.add_edge(
+                    int(em["u"]),
+                    int(em["v"]),
+                    region_idx=r_idx,
+                    p=reg.p.copy(),
+                    o=float(reg.o),
+                    rep_cost=float(em["rep_cost"]),
+                )
+
+            region_vertices = {int(k): [int(x) for x in v] for k, v in meta["region_vertices"].items()}
+            rep_points = data["rep_points"].copy() if "rep_points" in data else None
+            return cls(dim, regions, vertices, graph, region_vertices, rep_points=rep_points, stats=meta.get("stats", {}))

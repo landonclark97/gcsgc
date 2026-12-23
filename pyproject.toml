@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gcsgc"
+version = "0.1.0"
+description = "Graph of Convex Sets with General Costs (GCSGC) — collision-free trajectory optimization with nonconvex cost functions"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Charles Landon Clark", email = "landonclark97@gmail.com" }]
+keywords = ["robotics", "motion-planning", "gcs", "convex-optimization", "mccormick-relaxation"]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "torch>=2.0",
+    "highspy>=1.7",
+    "networkx>=3.0",
+    "cvxpy>=1.4",
+    "clarabel>=0.7",
+]
+
+[project.optional-dependencies]
+mosek = ["Mosek>=10.0"]
+plot = ["matplotlib>=3.7"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://clandonclark.com/projects/gcs-planning"
+Repository = "https://github.com/landonclark97/gcsgc"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
