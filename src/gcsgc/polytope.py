@@ -354,3 +354,60 @@ def aabbs_overlap(
     lo1, hi1 = box1
     lo2, hi2 = box2
     return bool(np.all(lo1 <= hi2 + tol) and np.all(lo2 <= hi1 + tol))
+
+
+def shared_facet_center(
+    A: np.ndarray,
+    b: np.ndarray,
+    normal: np.ndarray,
+    offset: float,
+) -> tuple[np.ndarray | None, float]:
+    """Compute the largest (n-1)-D Euclidean ball inside {A q <= b, normal @ q == offset}.
+
+    Returns `(center, radius)`. A positive radius certifies that the two polytopes
+    share a genuine (n-1)-dimensional facet rather than touching only at a lower-dimensional
+    corner or ridge.
+    """
+    A_arr = np.asarray(A, dtype=float)
+    b_arr = np.asarray(b, dtype=float).reshape(-1)
+    u = np.asarray(normal, dtype=float).reshape(-1)
+    u_norm = float(np.linalg.norm(u))
+    if u_norm < 1e-14:
+        return None, -1.0
+    u = u / u_norm
+    d = float(offset) / u_norm
+    n = A_arr.shape[1]
+
+    # Tangent norm of each halfspace normal projected onto u^perp: ||a_k - (a_k . u) u||_2
+    proj = A_arr - np.outer(A_arr @ u, u)
+    tangent_norms = np.linalg.norm(proj, axis=1)
+
+    solver = quiet_highs()
+    inf = highspy.kHighsInf
+    solver.addVars(n + 1, np.r_[np.full(n, -inf), 0.0], np.full(n + 1, inf))
+    solver.changeColCost(n, -1.0)
+
+    # Inequality rows: A q + tangent_norms * r <= b
+    # Equality row:    u^T q + 0 * r == d
+    aug = np.vstack((np.column_stack((A_arr, tangent_norms)), np.r_[u, 0.0]))
+    lower = np.r_[np.full(len(b_arr), -inf), d]
+    upper = np.r_[b_arr, d]
+    mat = sparse.csr_matrix(aug)
+    solver.addRows(
+        len(upper),
+        lower,
+        upper,
+        mat.nnz,
+        mat.indptr.astype(np.int32),
+        mat.indices.astype(np.int32),
+        mat.data,
+    )
+    if solver.run() == highspy.HighsStatus.kError:
+        solver.clearSolver()
+        solver.run()
+    status = solver.getModelStatus()
+    if status == highspy.HighsModelStatus.kOptimal:
+        sol = np.asarray(solver.getSolution().col_value, dtype=float)
+        return sol[:n].copy(), float(sol[n])
+    return None, -1.0
+

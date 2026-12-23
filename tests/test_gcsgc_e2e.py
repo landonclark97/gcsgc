@@ -11,6 +11,7 @@ from gcsgc import (
     GCSGCParams,
     GCSGCPlanner,
     GCSGCRoadmap,
+    LinearCostRegion,
     Polytope,
     decompose_relu_network,
     integrate_cost_polyline,
@@ -101,3 +102,33 @@ def test_gcsgc_direct_segment_and_3d_sanity() -> None:
     np.testing.assert_allclose(traj.waypoints[-1], q_g, atol=1e-6)
     assert traj.cost > 0.0
     assert traj.length >= float(np.linalg.norm(q_g - q_s)) - 1e-6
+
+
+def test_hyperplane_adjacency_rejects_corner_only_touches() -> None:
+    # 2x2 grid of cost regions meeting at origin (0, 0):
+    # True shared facets = 4 (N-S on left/right, E-W on top/bottom).
+    # Diagonal quadrants only touch at the 0-D corner (0, 0) and must NOT form vertices.
+    bounds = np.array([[-1.0, 1.0], [-1.0, 1.0]])
+    cf = [Polytope.from_aabb(bounds)]
+    quads = [
+        ([[-1.0, 0.0], [-1.0, 0.0]], np.array([[1.0, 0.0], [0.0, 1.0]]), np.array([0.0, 0.0])),
+        ([[0.0, 1.0], [-1.0, 0.0]], np.array([[-1.0, 0.0], [0.0, 1.0]]), np.array([0.0, 0.0])),
+        ([[-1.0, 0.0], [0.0, 1.0]], np.array([[1.0, 0.0], [0.0, -1.0]]), np.array([0.0, 0.0])),
+        ([[0.0, 1.0], [0.0, 1.0]], np.array([[-1.0, 0.0], [0.0, -1.0]]), np.array([0.0, 0.0])),
+    ]
+    cost_regions = [
+        LinearCostRegion(
+            polytope=Polytope.from_aabb(box),
+            p=np.zeros(2),
+            o=1.0,
+            witness=np.mean(box, axis=1),
+            activation_A=act_A,
+            activation_b=act_b,
+        )
+        for box, act_A, act_b in quads
+    ]
+    roadmap = GCSGCRoadmap.build(cf, cost_regions, facet_expansion=1e-2)
+    assert roadmap.num_regions == 4
+    assert roadmap.num_vertices == 4
+    assert roadmap.num_edges == 4
+

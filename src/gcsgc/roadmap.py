@@ -1,6 +1,7 @@
 """GCSGC roadmap construction, offline SLP representative graph, and persistence."""
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ import networkx as nx
 import numpy as np
 
 from .decomposition import LinearCostDecomposition, LinearCostRegion
-from .polytope import LinearOracle, Polytope, aabbs_overlap
+from .polytope import LinearOracle, Polytope, aabbs_overlap, shared_facet_center
 
 
 def edge_cost(q_start: np.ndarray, q_end: np.ndarray, p: np.ndarray, o: float) -> float:
@@ -111,13 +112,27 @@ class GCSGCRoadmap:
         if facet_expansion < 0.0:
             raise ValueError("facet_expansion must be non-negative")
 
-        # Precompute AABBs for fast rejection
+        # Precompute AABBs and pairwise collision-free overlaps
         cf_aabbs = [p.aabb() for p in cf_list]
         cost_aabbs = [cr.polytope.aabb() for cr in cost_list]
+        cf_overlaps: set[tuple[int, int]] = set()
+        for ja in range(len(cf_list)):
+            cf_overlaps.add((ja, ja))
+            for jb in range(ja + 1, len(cf_list)):
+                if aabbs_overlap(cf_aabbs[ja], cf_aabbs[jb], tol=1e-7) and not cf_list[ja].intersect(cf_list[jb]).is_empty():
+                    cf_overlaps.add((ja, jb))
+                    cf_overlaps.add((jb, ja))
 
         # Step 1: Collision-free linear-cost regions R_m = Q_j ∩ H_i
+        # Index internal activation hyperplanes into canonical opposite-side buckets
+        # (matching pwl-man-traj/graph.py) so neighbor discovery avoids O(M^2) checks
+        # and spurious corner-only touches under facet expansion.
         regions: list[CollisionFreeCostRegion] = []
-        region_exp_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+        region_exact_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
+        planes: dict[tuple[int, ...], tuple[set[int], set[int], np.ndarray, float]] = {}
+        by_cost_region: dict[int, list[int]] = defaultdict(list)
+
+        plane_quant = 1e7
         for j, q_poly in enumerate(cf_list):
             for i, cr in enumerate(cost_list):
                 if not aabbs_overlap(cf_aabbs[j], cost_aabbs[i]):
@@ -133,6 +148,8 @@ class GCSGCRoadmap:
                         exp_poly = exp_poly.prune_redundant()
                 else:
                     exp_poly = exact_poly
+
+                r_idx = len(regions)
                 regions.append(
                     CollisionFreeCostRegion(
                         polytope=exact_poly,
@@ -143,35 +160,112 @@ class GCSGCRoadmap:
                         cost_region_idx=i,
                     )
                 )
-                region_exp_aabbs.append(exp_poly.aabb())
+                region_exact_aabbs.append(exact_poly.aabb())
+                by_cost_region[i].append(r_idx)
+
+                act_A = cr.activation_A if cr.activation_A is not None else cr.polytope.A
+                act_b = cr.activation_b if cr.activation_b is not None else cr.polytope.b
+                for a_row, b_val in zip(act_A, act_b):
+                    norm = float(np.linalg.norm(a_row))
+                    if norm < 1e-14:
+                        continue
+                    plane = np.r_[a_row, float(b_val)] / norm
+                    nz = np.flatnonzero(np.abs(plane[:-1]) > 1e-12)
+                    if len(nz) == 0:
+                        continue
+                    sign = int(plane[nz[0]] < 0.0)
+                    if sign:
+                        plane = -plane
+                    key = tuple(np.round(plane * plane_quant).astype(np.int64).tolist())
+                    entry = planes.get(key)
+                    if entry is None:
+                        entry = (set(), set(), plane[:-1].copy(), float(plane[-1]))
+                        planes[key] = entry
+                    entry[sign].add(r_idx)
 
         if not regions:
             raise ValueError("No non-empty intersections between collision-free and linear-cost regions")
 
-        # Step 2: Vertices V_u = R_a ∩ R_b (using expanded linear-cost facets for full-dim volume)
+        # Step 2: Discover true adjacent pairs via canonical hyperplane buckets + same-cost CF overlaps
         vertices: list[GraphVertex] = []
         region_vertices: dict[int, list[int]] = {r: [] for r in range(len(regions))}
+        checked_pairs: set[tuple[int, int]] = set()
+        facet_tol = max(interior_tolerance, 1e-9)
         vertex_radius_tol = 1e-11 if facet_expansion > 0.0 else 0.0
+        candidate_checks = 0
 
-        for a in range(len(regions)):
-            for b in range(a + 1, len(regions)):
-                if not aabbs_overlap(region_exp_aabbs[a], region_exp_aabbs[b]):
-                    continue
-                v_poly = regions[a].expanded_polytope.intersect(regions[b].expanded_polytope)
-                center, radius = v_poly.chebyshev_center()
-                if center is None:
-                    continue
-                if vertex_radius_tol > 0.0 and radius <= vertex_radius_tol:
-                    continue
-                if prune_redundant:
-                    v_poly = v_poly.prune_redundant()
+        def _register_vertex(a: int, b: int, v_poly: Polytope, center: np.ndarray) -> None:
+            if prune_redundant:
+                v_poly = v_poly.prune_redundant()
+                c_pruned, _ = v_poly.chebyshev_center()
+                if c_pruned is not None:
+                    center = c_pruned
+            vid = len(vertices)
+            vertices.append(GraphVertex(vid, v_poly, center, (a, b)))
+            region_vertices[a].append(vid)
+            region_vertices[b].append(vid)
+
+        # 2a) Pairs on opposite sides of a shared internal activation hyperplane
+        for pos_set, neg_set, u_norm, d_off in planes.values():
+            if not pos_set or not neg_set:
+                continue
+            for a in sorted(pos_set):
+                reg_a = regions[a]
+                for b in sorted(neg_set):
+                    if a == b:
+                        continue
+                    pair = (a, b) if a < b else (b, a)
+                    if pair in checked_pairs:
+                        continue
+                    reg_b = regions[b]
+                    if (reg_a.collision_region_idx, reg_b.collision_region_idx) not in cf_overlaps:
+                        continue
+                    if not aabbs_overlap(region_exact_aabbs[a], region_exact_aabbs[b], tol=1e-7):
+                        continue
+                    checked_pairs.add(pair)
+                    candidate_checks += 1
+
+                    # Certify a genuine (n-1)-D shared facet on u_norm @ q == d_off (no corner-only touches)
+                    A_comb = np.vstack((reg_a.polytope.A, reg_b.polytope.A))
+                    b_comb = np.concatenate((reg_a.polytope.b, reg_b.polytope.b))
+                    f_center, f_radius = shared_facet_center(A_comb, b_comb, u_norm, d_off)
+                    if f_center is None or f_radius <= facet_tol:
+                        continue
+
+                    # Build full-dimensional vertex polytope via linear-cost facet expansion
+                    v_poly = reg_a.expanded_polytope.intersect(reg_b.expanded_polytope)
+                    center, radius = v_poly.chebyshev_center()
+                    if center is None:
+                        continue
+                    if vertex_radius_tol > 0.0 and radius <= vertex_radius_tol:
+                        continue
+                    _register_vertex(pair[0], pair[1], v_poly, center)
+
+        # 2b) Pairs sharing the same linear-cost region across distinct overlapping collision-free regions
+        for r_list in by_cost_region.values():
+            if len(r_list) < 2:
+                continue
+            for idx_a in range(len(r_list)):
+                a = r_list[idx_a]
+                reg_a = regions[a]
+                for idx_b in range(idx_a + 1, len(r_list)):
+                    b = r_list[idx_b]
+                    pair = (a, b) if a < b else (b, a)
+                    if pair in checked_pairs:
+                        continue
+                    reg_b = regions[b]
+                    if (reg_a.collision_region_idx, reg_b.collision_region_idx) not in cf_overlaps:
+                        continue
+                    if not aabbs_overlap(region_exact_aabbs[a], region_exact_aabbs[b], tol=1e-7):
+                        continue
+                    checked_pairs.add(pair)
+                    candidate_checks += 1
+
+                    v_poly = reg_a.polytope.intersect(reg_b.polytope)
                     center, _ = v_poly.chebyshev_center()
                     if center is None:
                         continue
-                vid = len(vertices)
-                vertices.append(GraphVertex(vid, v_poly, center, (a, b)))
-                region_vertices[a].append(vid)
-                region_vertices[b].append(vid)
+                    _register_vertex(pair[0], pair[1], v_poly, center)
 
         # Step 3: Edges connect vertices belonging to the same collision-free linear-cost region
         graph = nx.Graph()
@@ -200,6 +294,8 @@ class GCSGCRoadmap:
             "num_vertices": len(vertices),
             "num_edges": graph.number_of_edges(),
             "facet_expansion": facet_expansion,
+            "hyperplane_buckets": len(planes),
+            "candidate_pair_checks": candidate_checks,
             "rep_graph_optimized": False,
         }
         return cls(dim, regions, vertices, graph, region_vertices, rep_points=rep_points, stats=stats)

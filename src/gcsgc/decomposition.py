@@ -29,6 +29,8 @@ class LinearCostRegion:
     o: float  # scalar affine cost offset
     witness: np.ndarray  # strictly interior configuration inside H
     pattern: tuple[int, ...] = ()
+    activation_A: np.ndarray | None = None  # internal ReLU activation halfspace normals
+    activation_b: np.ndarray | None = None  # internal ReLU activation halfspace offsets
 
     def cost(self, q: np.ndarray) -> float:
         q_arr = np.asarray(q, dtype=float).reshape(-1)
@@ -178,8 +180,13 @@ def decompose_relu_network(
             # Scalar output: c(q) = output_scale * (output_W @ (W q + bias) + output_b) + output_center
             p_vec = (net.output_scale * (net.output_weight @ W)).reshape(-1)
             o_val = float(net.output_scale * ((net.output_weight @ bias + net.output_bias).item()) + net.output_center)
-            poly = Polytope.from_halfspaces(np.asarray(rows, dtype=float), np.asarray(rhs, dtype=float))
-            regions.append(LinearCostRegion(poly, p_vec, o_val, witness[:n].copy(), tuple(pattern)))
+            rows_arr = np.asarray(rows, dtype=float)
+            rhs_arr = np.asarray(rhs, dtype=float)
+            poly = Polytope.from_halfspaces(rows_arr, rhs_arr)
+            # First 2*n rows are domain box bounds; remaining rows are internal activation hyperplanes
+            act_A = rows_arr[2 * n :].copy()
+            act_b = rhs_arr[2 * n :].copy()
+            regions.append(LinearCostRegion(poly, p_vec, o_val, witness[:n].copy(), tuple(pattern), act_A, act_b))
             if progress is not None and len(regions) % 500 == 0:
                 progress(dict(stage="decomposition", regions=len(regions), **stats, seconds=time.perf_counter() - started))
             return
