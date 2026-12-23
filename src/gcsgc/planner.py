@@ -9,7 +9,7 @@ import cvxpy as cp
 import networkx as nx
 import numpy as np
 
-from .polytope import Polytope
+from .polytope import Polytope, batch_aabbs, batch_linear_extrema
 from .roadmap import GCSGCRoadmap, edge_cost
 
 _START_NODE = "__start__"
@@ -540,6 +540,30 @@ class GCSGCPlanner:
 
         if not directed_edges:
             raise RuntimeError("Pruned graph has no directed edges connecting q_start to q_goal")
+
+        # Batch-warm caches for active vertices' linear extrema and AABBs via batch-lp
+        uncached_lin_keys: list[tuple[int, int]] = []
+        seen_lin_keys: set[tuple[int, int]] = set()
+        active_vert_ids: set[int] = set()
+        for u, v, data in directed_edges:
+            r_idx = int(data["region_idx"])
+            for node in (u, v):
+                if node not in (_START_NODE, _GOAL_NODE):
+                    vid = int(node)
+                    active_vert_ids.add(vid)
+                    key = (vid, r_idx)
+                    if key not in self._lin_bound_cache and key not in seen_lin_keys:
+                        seen_lin_keys.add(key)
+                        uncached_lin_keys.append(key)
+        if active_vert_ids:
+            batch_aabbs([self.roadmap.vertices[vid].polytope for vid in active_vert_ids])
+        if uncached_lin_keys:
+            lin_queries = [
+                (self.roadmap.vertices[vid].polytope, self.roadmap.regions[r_idx].p)
+                for vid, r_idx in uncached_lin_keys
+            ]
+            for key, bounds_val in zip(uncached_lin_keys, batch_linear_extrema(lin_queries)):
+                self._lin_bound_cache[key] = bounds_val
 
         # Build CVXPY perspective McCormick GCS problem (Paper Eq. 27)
         n = self.roadmap.dim

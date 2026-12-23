@@ -8,11 +8,18 @@ from pathlib import Path
 import time
 from typing import Sequence
 
+from batch_lp import Problem as BatchLPProblem, solve_batch_lp
 import networkx as nx
 import numpy as np
 
 from .decomposition import LinearCostDecomposition, LinearCostRegion
-from .polytope import LinearOracle, Polytope, aabbs_overlap, shared_facet_center
+from .polytope import (
+    Polytope,
+    aabbs_overlap,
+    batch_aabbs,
+    batch_chebyshev_centers,
+    batch_shared_facet_centers,
+)
 
 
 def edge_cost(q_start: np.ndarray, q_end: np.ndarray, p: np.ndarray, o: float) -> float:
@@ -112,79 +119,92 @@ class GCSGCRoadmap:
         if facet_expansion < 0.0:
             raise ValueError("facet_expansion must be non-negative")
 
-        # Precompute AABBs and pairwise collision-free overlaps
-        cf_aabbs = [p.aabb() for p in cf_list]
-        cost_aabbs = [cr.polytope.aabb() for cr in cost_list]
-        cf_overlaps: set[tuple[int, int]] = set()
+        # Precompute AABBs and pairwise collision-free overlaps in parallel via batch-lp
+        cf_aabbs = batch_aabbs(cf_list)
+        cost_aabbs = batch_aabbs([cr.polytope for cr in cost_list])
+        cf_overlaps: set[tuple[int, int]] = {(j, j) for j in range(len(cf_list))}
+        cf_pair_ids: list[tuple[int, int]] = []
+        cf_pair_polys: list[Polytope] = []
         for ja in range(len(cf_list)):
-            cf_overlaps.add((ja, ja))
             for jb in range(ja + 1, len(cf_list)):
-                if aabbs_overlap(cf_aabbs[ja], cf_aabbs[jb], tol=1e-7) and not cf_list[ja].intersect(cf_list[jb]).is_empty():
+                if aabbs_overlap(cf_aabbs[ja], cf_aabbs[jb], tol=1e-7):
+                    cf_pair_ids.append((ja, jb))
+                    cf_pair_polys.append(cf_list[ja].intersect(cf_list[jb]))
+        if cf_pair_polys:
+            for (ja, jb), (c, _) in zip(cf_pair_ids, batch_chebyshev_centers(cf_pair_polys)):
+                if c is not None:
                     cf_overlaps.add((ja, jb))
                     cf_overlaps.add((jb, ja))
 
-        # Step 1: Collision-free linear-cost regions R_m = Q_j ∩ H_i
+        # Step 1: Collision-free linear-cost regions R_m = Q_j ∩ H_i (parallel feasibility via batch-lp)
         # Index internal activation hyperplanes into canonical opposite-side buckets
         # (matching pwl-man-traj/graph.py) so neighbor discovery avoids O(M^2) checks
         # and spurious corner-only touches under facet expansion.
+        cand_region_pairs: list[tuple[int, int]] = []
+        cand_exact_polys: list[Polytope] = []
+        for j, q_poly in enumerate(cf_list):
+            for i, cr in enumerate(cost_list):
+                if aabbs_overlap(cf_aabbs[j], cost_aabbs[i]):
+                    cand_region_pairs.append((j, i))
+                    cand_exact_polys.append(q_poly.intersect(cr.polytope))
+
+        cand_centers = batch_chebyshev_centers(cand_exact_polys)
         regions: list[CollisionFreeCostRegion] = []
-        region_exact_aabbs: list[tuple[np.ndarray, np.ndarray]] = []
         planes: dict[tuple[int, ...], tuple[set[int], set[int], np.ndarray, float]] = {}
         by_cost_region: dict[int, list[int]] = defaultdict(list)
 
         plane_quant = 1e7
-        for j, q_poly in enumerate(cf_list):
-            for i, cr in enumerate(cost_list):
-                if not aabbs_overlap(cf_aabbs[j], cost_aabbs[i]):
-                    continue
-                exact_poly = q_poly.intersect(cr.polytope)
-                if exact_poly.is_empty(tol=interior_tolerance):
-                    continue
+        for (j, i), exact_poly, (center, radius) in zip(cand_region_pairs, cand_exact_polys, cand_centers):
+            if center is None or radius <= interior_tolerance:
+                continue
+            q_poly = cf_list[j]
+            cr = cost_list[i]
+            if prune_redundant:
+                exact_poly = exact_poly.prune_redundant()
+            if facet_expansion > 0.0:
+                exp_poly = q_poly.intersect(cr.polytope.expand(facet_expansion))
                 if prune_redundant:
-                    exact_poly = exact_poly.prune_redundant()
-                if facet_expansion > 0.0:
-                    exp_poly = q_poly.intersect(cr.polytope.expand(facet_expansion))
-                    if prune_redundant:
-                        exp_poly = exp_poly.prune_redundant()
-                else:
-                    exp_poly = exact_poly
+                    exp_poly = exp_poly.prune_redundant()
+            else:
+                exp_poly = exact_poly
 
-                r_idx = len(regions)
-                regions.append(
-                    CollisionFreeCostRegion(
-                        polytope=exact_poly,
-                        expanded_polytope=exp_poly,
-                        p=cr.p.copy(),
-                        o=float(cr.o),
-                        collision_region_idx=j,
-                        cost_region_idx=i,
-                    )
+            r_idx = len(regions)
+            regions.append(
+                CollisionFreeCostRegion(
+                    polytope=exact_poly,
+                    expanded_polytope=exp_poly,
+                    p=cr.p.copy(),
+                    o=float(cr.o),
+                    collision_region_idx=j,
+                    cost_region_idx=i,
                 )
-                region_exact_aabbs.append(exact_poly.aabb())
-                by_cost_region[i].append(r_idx)
+            )
+            by_cost_region[i].append(r_idx)
 
-                act_A = cr.activation_A if cr.activation_A is not None else cr.polytope.A
-                act_b = cr.activation_b if cr.activation_b is not None else cr.polytope.b
-                for a_row, b_val in zip(act_A, act_b):
-                    norm = float(np.linalg.norm(a_row))
-                    if norm < 1e-14:
-                        continue
-                    plane = np.r_[a_row, float(b_val)] / norm
-                    nz = np.flatnonzero(np.abs(plane[:-1]) > 1e-12)
-                    if len(nz) == 0:
-                        continue
-                    sign = int(plane[nz[0]] < 0.0)
-                    if sign:
-                        plane = -plane
-                    key = tuple(np.round(plane * plane_quant).astype(np.int64).tolist())
-                    entry = planes.get(key)
-                    if entry is None:
-                        entry = (set(), set(), plane[:-1].copy(), float(plane[-1]))
-                        planes[key] = entry
-                    entry[sign].add(r_idx)
+            act_A = cr.activation_A if cr.activation_A is not None else cr.polytope.A
+            act_b = cr.activation_b if cr.activation_b is not None else cr.polytope.b
+            for a_row, b_val in zip(act_A, act_b):
+                norm = float(np.linalg.norm(a_row))
+                if norm < 1e-14:
+                    continue
+                plane = np.r_[a_row, float(b_val)] / norm
+                nz = np.flatnonzero(np.abs(plane[:-1]) > 1e-12)
+                if len(nz) == 0:
+                    continue
+                sign = int(plane[nz[0]] < 0.0)
+                if sign:
+                    plane = -plane
+                key = tuple(np.round(plane * plane_quant).astype(np.int64).tolist())
+                entry = planes.get(key)
+                if entry is None:
+                    entry = (set(), set(), plane[:-1].copy(), float(plane[-1]))
+                    planes[key] = entry
+                entry[sign].add(r_idx)
 
         if not regions:
             raise ValueError("No non-empty intersections between collision-free and linear-cost regions")
+
+        region_exact_aabbs = batch_aabbs([r.polytope for r in regions])
 
         # Step 2: Discover true adjacent pairs via canonical hyperplane buckets + same-cost CF overlaps
         vertices: list[GraphVertex] = []
@@ -192,7 +212,6 @@ class GCSGCRoadmap:
         checked_pairs: set[tuple[int, int]] = set()
         facet_tol = max(interior_tolerance, 1e-9)
         vertex_radius_tol = 1e-11 if facet_expansion > 0.0 else 0.0
-        candidate_checks = 0
 
         def _register_vertex(a: int, b: int, v_poly: Polytope, center: np.ndarray) -> None:
             if prune_redundant:
@@ -205,7 +224,9 @@ class GCSGCRoadmap:
             region_vertices[a].append(vid)
             region_vertices[b].append(vid)
 
-        # 2a) Pairs on opposite sides of a shared internal activation hyperplane
+        # 2a) Collect all opposite-side hyperplane candidates and batch-verify (n-1)-D shared facets
+        facet_pairs: list[tuple[int, int]] = []
+        facet_specs: list[tuple[np.ndarray, np.ndarray, np.ndarray, float]] = []
         for pos_set, neg_set, u_norm, d_off in planes.values():
             if not pos_set or not neg_set:
                 continue
@@ -223,25 +244,37 @@ class GCSGCRoadmap:
                     if not aabbs_overlap(region_exact_aabbs[a], region_exact_aabbs[b], tol=1e-7):
                         continue
                     checked_pairs.add(pair)
-                    candidate_checks += 1
+                    facet_pairs.append(pair)
+                    facet_specs.append(
+                        (
+                            np.vstack((reg_a.polytope.A, reg_b.polytope.A)),
+                            np.concatenate((reg_a.polytope.b, reg_b.polytope.b)),
+                            u_norm,
+                            d_off,
+                        )
+                    )
 
-                    # Certify a genuine (n-1)-D shared facet on u_norm @ q == d_off (no corner-only touches)
-                    A_comb = np.vstack((reg_a.polytope.A, reg_b.polytope.A))
-                    b_comb = np.concatenate((reg_a.polytope.b, reg_b.polytope.b))
-                    f_center, f_radius = shared_facet_center(A_comb, b_comb, u_norm, d_off)
-                    if f_center is None or f_radius <= facet_tol:
-                        continue
+        facet_results = batch_shared_facet_centers(facet_specs)
+        verified_facet_pairs: list[tuple[int, int]] = []
+        verified_facet_polys: list[Polytope] = []
+        for (a, b), (f_center, f_radius) in zip(facet_pairs, facet_results):
+            if f_center is None or f_radius <= facet_tol:
+                continue
+            verified_facet_pairs.append((a, b))
+            verified_facet_polys.append(regions[a].expanded_polytope.intersect(regions[b].expanded_polytope))
 
-                    # Build full-dimensional vertex polytope via linear-cost facet expansion
-                    v_poly = reg_a.expanded_polytope.intersect(reg_b.expanded_polytope)
-                    center, radius = v_poly.chebyshev_center()
-                    if center is None:
-                        continue
-                    if vertex_radius_tol > 0.0 and radius <= vertex_radius_tol:
-                        continue
-                    _register_vertex(pair[0], pair[1], v_poly, center)
+        for (a, b), v_poly, (center, radius) in zip(
+            verified_facet_pairs, verified_facet_polys, batch_chebyshev_centers(verified_facet_polys)
+        ):
+            if center is None:
+                continue
+            if vertex_radius_tol > 0.0 and radius <= vertex_radius_tol:
+                continue
+            _register_vertex(a, b, v_poly, center)
 
         # 2b) Pairs sharing the same linear-cost region across distinct overlapping collision-free regions
+        same_cost_pairs: list[tuple[int, int]] = []
+        same_cost_polys: list[Polytope] = []
         for r_list in by_cost_region.values():
             if len(r_list) < 2:
                 continue
@@ -259,13 +292,17 @@ class GCSGCRoadmap:
                     if not aabbs_overlap(region_exact_aabbs[a], region_exact_aabbs[b], tol=1e-7):
                         continue
                     checked_pairs.add(pair)
-                    candidate_checks += 1
+                    same_cost_pairs.append(pair)
+                    same_cost_polys.append(reg_a.polytope.intersect(reg_b.polytope))
 
-                    v_poly = reg_a.polytope.intersect(reg_b.polytope)
-                    center, _ = v_poly.chebyshev_center()
-                    if center is None:
-                        continue
-                    _register_vertex(pair[0], pair[1], v_poly, center)
+        for (a, b), v_poly, (center, _) in zip(
+            same_cost_pairs, same_cost_polys, batch_chebyshev_centers(same_cost_polys)
+        ):
+            if center is None:
+                continue
+            _register_vertex(a, b, v_poly, center)
+
+        candidate_checks = len(facet_pairs) + len(same_cost_pairs)
 
         # Step 3: Edges connect vertices belonging to the same collision-free linear-cost region
         graph = nx.Graph()
@@ -328,7 +365,7 @@ class GCSGCRoadmap:
         p_mat = np.array([e[2]["p"] for e in edges], dtype=float)
         o_vec = np.array([e[2]["o"] for e in edges], dtype=float)
 
-        oracles = [LinearOracle(v.polytope.A, v.polytope.b) for v in self.vertices]
+        vert_Ab = [(v.polytope.A, v.polytope.b) for v in self.vertices]
 
         def total_cost_and_grad(Q: np.ndarray) -> tuple[float, np.ndarray]:
             qa = Q[u_idx]
@@ -364,13 +401,27 @@ class GCSGCRoadmap:
         for it in range(max_iters):
             iters_run = it + 1
             cand = pts.copy()
-            for idx, oracle in enumerate(oracles):
-                if not np.any(grad[idx]):
+            active_idx: list[int] = []
+            lp_problems: list[BatchLPProblem] = []
+            for idx, (A_v, b_v) in enumerate(vert_Ab):
+                g_i = grad[idx]
+                if not np.any(g_i):
                     continue
-                oracle.set_box_bounds(pts[idx] - step, pts[idx] + step)
-                sol = oracle.solve(grad[idx])
-                if sol is not None:
-                    cand[idx] = sol
+                active_idx.append(idx)
+                lp_problems.append(
+                    BatchLPProblem(
+                        c=g_i,
+                        A=A_v,
+                        b=b_v,
+                        bounds=(pts[idx] - step, pts[idx] + step),
+                    )
+                )
+
+            if lp_problems:
+                sols = solve_batch_lp(lp_problems)
+                for idx, sol in zip(active_idx, sols):
+                    if sol.status == "Optimal" and sol.x is not None:
+                        cand[idx] = np.asarray(sol.x, dtype=float)
 
             # Backtracking line search along the feasible SLP direction (convexity preserves feasibility)
             accepted = False

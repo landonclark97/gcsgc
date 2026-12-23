@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from batch_lp import Problem as BatchLPProblem, solve_batch_lp
 import cvxpy as cp
 import highspy
 import numpy as np
@@ -410,4 +411,170 @@ def shared_facet_center(
         sol = np.asarray(solver.getSolution().col_value, dtype=float)
         return sol[:n].copy(), float(sol[n])
     return None, -1.0
+
+
+def batch_chebyshev_centers(
+    polytopes: Sequence[Polytope],
+    *,
+    num_threads: int | None = None,
+) -> list[tuple[np.ndarray | None, float]]:
+    """Compute Chebyshev (center, radius) for many polytopes in parallel via `batch-lp`."""
+    results: list[tuple[np.ndarray | None, float] | None] = [None] * len(polytopes)
+    pending_indices: list[int] = []
+    problems: list[BatchLPProblem] = []
+
+    for idx, poly in enumerate(polytopes):
+        if poly._chebyshev is not None:
+            c, r = poly._chebyshev
+            results[idx] = (None if c is None else c.copy(), r)
+            continue
+        n = poly.dim
+        norms = np.linalg.norm(poly.A, axis=1)
+        c_vec = np.zeros(n + 1, dtype=float)
+        c_vec[n] = -1.0
+        lb = np.r_[np.full(n, -np.inf), 0.0]
+        ub = np.full(n + 1, np.inf)
+        A_aug = np.column_stack((poly.A, norms)) if poly.num_constraints > 0 else np.zeros((0, n + 1), dtype=float)
+        problems.append(BatchLPProblem(c=c_vec, A=A_aug, b=poly.b, bounds=(lb, ub)))
+        pending_indices.append(idx)
+
+    if problems:
+        sols = solve_batch_lp(problems, num_threads=num_threads)
+        for idx, sol in zip(pending_indices, sols):
+            poly = polytopes[idx]
+            n = poly.dim
+            if sol.status == "Optimal" and sol.x is not None:
+                x = np.asarray(sol.x, dtype=float)
+                poly._chebyshev = (x[:n].copy(), float(x[n]))
+            elif sol.status == "Unbounded":
+                pt = LinearOracle(poly.A, poly.b).solve()
+                poly._chebyshev = (pt, float("inf") if pt is not None else -1.0)
+            else:
+                poly._chebyshev = (None, -1.0)
+            c, r = poly._chebyshev
+            results[idx] = (None if c is None else c.copy(), r)
+
+    return [r if r is not None else (None, -1.0) for r in results]
+
+
+def batch_aabbs(
+    polytopes: Sequence[Polytope],
+    *,
+    num_threads: int | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Compute tight axis-aligned bounding boxes for many polytopes in parallel via `batch-lp`."""
+    results: list[tuple[np.ndarray, np.ndarray] | None] = [None] * len(polytopes)
+    pending: list[int] = []
+    problems: list[BatchLPProblem] = []
+
+    for idx, poly in enumerate(polytopes):
+        if poly._aabb is not None:
+            results[idx] = (poly._aabb[0].copy(), poly._aabb[1].copy())
+            continue
+        n = poly.dim
+        lb = np.full(n, -np.inf)
+        ub = np.full(n, np.inf)
+        pending.append(idx)
+        for axis in range(n):
+            c_min = np.zeros(n, dtype=float)
+            c_min[axis] = 1.0
+            c_max = np.zeros(n, dtype=float)
+            c_max[axis] = -1.0
+            problems.append(BatchLPProblem(c=c_min, A=poly.A, b=poly.b, bounds=(lb, ub)))
+            problems.append(BatchLPProblem(c=c_max, A=poly.A, b=poly.b, bounds=(lb, ub)))
+
+    if problems:
+        sols = solve_batch_lp(problems, num_threads=num_threads)
+        cursor = 0
+        for idx in pending:
+            poly = polytopes[idx]
+            n = poly.dim
+            lo = np.empty(n, dtype=float)
+            hi = np.empty(n, dtype=float)
+            for axis in range(n):
+                r_min = sols[cursor]
+                r_max = sols[cursor + 1]
+                cursor += 2
+                if r_min.status != "Optimal" or r_min.x is None or r_max.status != "Optimal" or r_max.x is None:
+                    raise ValueError("Cannot compute AABB of an empty or unbounded polytope")
+                lo[axis] = float(r_min.x[axis])
+                hi[axis] = float(r_max.x[axis])
+            poly._aabb = (lo, hi)
+            results[idx] = (lo.copy(), hi.copy())
+
+    return [r for r in results if r is not None]
+
+
+def batch_shared_facet_centers(
+    specs: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, float]],
+    *,
+    num_threads: int | None = None,
+) -> list[tuple[np.ndarray | None, float]]:
+    """Compute (n-1)-D shared-facet Chebyshev balls in parallel via `batch-lp`.
+
+    Each entry in `specs` is `(A, b, unit_normal, offset)`.
+    """
+    if not specs:
+        return []
+    problems: list[BatchLPProblem] = []
+    valid_indices: list[int] = []
+    out: list[tuple[np.ndarray | None, float]] = [(None, -1.0)] * len(specs)
+
+    for idx, (A_arr, b_arr, u_raw, offset) in enumerate(specs):
+        u = np.asarray(u_raw, dtype=float).reshape(-1)
+        u_norm = float(np.linalg.norm(u))
+        if u_norm < 1e-14:
+            continue
+        u = u / u_norm
+        d = float(offset) / u_norm
+        n = A_arr.shape[1]
+        proj = A_arr - np.outer(A_arr @ u, u)
+        tangent_norms = np.linalg.norm(proj, axis=1)
+
+        c_vec = np.zeros(n + 1, dtype=float)
+        c_vec[n] = -1.0
+        lb = np.r_[np.full(n, -np.inf), 0.0]
+        ub = np.full(n + 1, np.inf)
+        A_aug = np.column_stack((A_arr, tangent_norms))
+        A_eq = np.r_[u, 0.0][None, :]
+        b_eq = np.array([d], dtype=float)
+        problems.append(BatchLPProblem(c=c_vec, A=A_aug, b=b_arr, A_eq=A_eq, b_eq=b_eq, bounds=(lb, ub)))
+        valid_indices.append(idx)
+
+    if problems:
+        sols = solve_batch_lp(problems, num_threads=num_threads)
+        for idx, sol in zip(valid_indices, sols):
+            if sol.status == "Optimal" and sol.x is not None:
+                x = np.asarray(sol.x, dtype=float)
+                out[idx] = (x[:-1].copy(), float(x[-1]))
+    return out
+
+
+def batch_linear_extrema(
+    queries: Sequence[tuple[Polytope, np.ndarray]],
+    *,
+    num_threads: int | None = None,
+) -> list[tuple[float, float]]:
+    """Compute exact (min c@q, max c@q) over many (Polytope, c) pairs in parallel via `batch-lp`."""
+    if not queries:
+        return []
+    problems: list[BatchLPProblem] = []
+    for poly, c in queries:
+        n = poly.dim
+        c_arr = np.asarray(c, dtype=float).reshape(-1)
+        lb = np.full(n, -np.inf)
+        ub = np.full(n, np.inf)
+        problems.append(BatchLPProblem(c=c_arr, A=poly.A, b=poly.b, bounds=(lb, ub)))
+        problems.append(BatchLPProblem(c=-c_arr, A=poly.A, b=poly.b, bounds=(lb, ub)))
+
+    sols = solve_batch_lp(problems, num_threads=num_threads)
+    out: list[tuple[float, float]] = []
+    for i in range(len(queries)):
+        r_min = sols[2 * i]
+        r_max = sols[2 * i + 1]
+        if r_min.status != "Optimal" or r_min.objective is None or r_max.status != "Optimal" or r_max.objective is None:
+            raise ValueError("Polytope is empty or unbounded for linear extrema")
+        out.append((float(r_min.objective), float(-r_max.objective)))
+    return out
+
 
