@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import heapq
 import time
 from typing import Callable, Hashable
 
@@ -9,7 +10,7 @@ import cvxpy as cp
 import networkx as nx
 import numpy as np
 
-from .polytope import Polytope, batch_aabbs, batch_linear_extrema
+from .polytope import batch_linear_extrema
 from .roadmap import GCSGCRoadmap, edge_cost
 
 _START_NODE = "__start__"
@@ -134,7 +135,6 @@ class GCSGCPlanner:
         self._goal_regions: list[int] = []
         self._solver_name: str | None = None
         self._lin_bound_cache: dict[tuple[int, int], tuple[float, float]] = {}
-        self._dist_bound_cache: dict[tuple[int, int], tuple[float, float]] = {}
 
     def _find_containing_regions(self, q: np.ndarray, tol: float = 1e-6) -> list[int]:
         exact = [idx for idx, r in enumerate(self.roadmap.regions) if r.polytope.contains(q, tol=tol)]
@@ -175,92 +175,70 @@ class GCSGCPlanner:
         self._lin_bound_cache[key] = bounds
         return bounds
 
-    def _edge_mccormick_bounds(
+    def _terminal_mccormick_bounds(
         self,
-        u: Hashable,
-        v: Hashable,
+        point: np.ndarray,
+        vertex_id: int,
         region_idx: int,
-        q_start: np.ndarray,
-        q_goal: np.ndarray,
     ) -> tuple[float, float, float, float]:
-        """Compute (f_min, f_max, h_min, h_max) for edge e=(u, v) inside region_idx."""
+        """Compute exact (f_min, f_max, h_min, h_max) for a start/goal edge touching vertex_id."""
         reg = self.roadmap.regions[region_idx]
         p_e, o_e = reg.p, reg.o
+        p_pt = float(p_e @ point)
+        pv_min, pv_max = self._vertex_lin_bounds(vertex_id, region_idx)
 
-        if u == _START_NODE:
-            pu_min = pu_max = float(p_e @ q_start)
-        elif u == _GOAL_NODE:
-            pu_min = pu_max = float(p_e @ q_goal)
-        else:
-            pu_min, pu_max = self._vertex_lin_bounds(int(u), region_idx)
+        f_min = max(0.0, 0.5 * (p_pt + pv_min) + o_e)
+        f_max = max(f_min, 0.5 * (p_pt + pv_max) + o_e)
 
-        if v == _START_NODE:
-            pv_min = pv_max = float(p_e @ q_start)
-        elif v == _GOAL_NODE:
-            pv_min = pv_max = float(p_e @ q_goal)
-        else:
-            pv_min, pv_max = self._vertex_lin_bounds(int(v), region_idx)
-
-        f_min = 0.5 * (pu_min + pv_min) + o_e
-        f_max = 0.5 * (pu_max + pv_max) + o_e
-        # Clamp tiny numerical negatives to 0 so McCormick SOCP inequalities remain DCP-convex
-        if f_min < 0.0:
-            f_min = 0.0
-        if f_max < f_min:
-            f_max = f_min
-
-        # Distance bounds h_min, h_max
-        if u == _START_NODE and v == _GOAL_NODE:
-            d = float(np.linalg.norm(q_start - q_goal))
-            return f_min, f_max, d, d
-
-        def _point_to_poly_dist(pt: np.ndarray, poly: Polytope) -> tuple[float, float]:
-            if poly.contains(pt, tol=1e-7):
-                h_lo = 0.0
-            else:
-                q_var = cp.Variable(poly.dim)
-                prob = cp.Problem(cp.Minimize(cp.norm2(q_var - pt)), [poly.A @ q_var <= poly.b])
-                prob.solve(solver=cp.CLARABEL)
-                h_lo = max(0.0, float(prob.value)) if prob.value is not None else 0.0
-            if poly.dim == 2:
-                verts = poly.vertices_2d()
-                if verts is not None and len(verts) > 0:
-                    h_hi = float(np.max(np.linalg.norm(verts - pt[None, :], axis=1)))
-                    return h_lo, max(h_lo, h_hi)
-            lo, hi = poly.aabb()
-            span = np.maximum(np.abs(hi - pt), np.abs(pt - lo))
-            return h_lo, max(h_lo, float(np.linalg.norm(span)))
-
-        if u == _START_NODE:
-            h_min, h_max = _point_to_poly_dist(q_start, self.roadmap.vertices[int(v)].polytope)
-        elif v == _GOAL_NODE:
-            h_min, h_max = _point_to_poly_dist(q_goal, self.roadmap.vertices[int(u)].polytope)
-        else:
-            iu, iv = int(u), int(v)
-            pair = (iu, iv) if iu < iv else (iv, iu)
-            cached_d = self._dist_bound_cache.get(pair)
-            if cached_d is not None:
-                h_min, h_max = cached_d
-            else:
-                poly_u = self.roadmap.vertices[iu].polytope
-                poly_v = self.roadmap.vertices[iv].polytope
-                h_min = poly_u.min_distance_to(poly_v)
-                h_max = max(h_min, poly_u.max_distance_to(poly_v))
-                self._dist_bound_cache[pair] = (h_min, h_max)
-
+        poly = self.roadmap.vertices[vertex_id].polytope
+        h_min = poly.min_distance_to_point(point)
+        h_max = max(h_min, poly.max_distance_to_point(point))
         return f_min, f_max, h_min, h_max
 
     def _preprocess_graph(
         self,
-        query_graph: nx.Graph,
+        start_edges: dict[int, dict],
+        goal_edges: dict[int, dict],
         rng: np.random.Generator,
     ) -> list[tuple[Hashable, Hashable, dict]]:
-        """Online directed graph simplification via Dijkstra + Boltzmann k-path sampling (Eqs. 30-31)."""
-        # Reverse Dijkstra from goal gives exact minimum cost-to-go C_hat(v, g)
-        try:
-            c_hat = nx.single_source_dijkstra_path_length(query_graph, _GOAL_NODE, weight="rep_cost")
-        except nx.NetworkXNoPath as exc:
-            raise RuntimeError("No collision-free path connects q_start and q_goal in the roadmap") from exc
+        """Online directed graph simplification without copying roadmap.graph (Eqs. 30-31)."""
+        base_adj = self.roadmap.graph._adj
+
+        # Reverse Dijkstra from _GOAL_NODE directly over base_adj + start/goal overlays
+        c_hat: dict[Hashable, float] = {_GOAL_NODE: 0.0}
+        next_on_shortest: dict[Hashable, Hashable] = {}
+        heap: list[tuple[float, int, Hashable]] = [(0.0, 0, _GOAL_NODE)]
+        tie = 1
+
+        while heap:
+            dist_u, _, u = heapq.heappop(heap)
+            if dist_u > c_hat.get(u, float("inf")):
+                continue
+            if u == _GOAL_NODE:
+                for vid, data in goal_edges.items():
+                    cand = dist_u + float(data["rep_cost"])
+                    if cand < c_hat.get(vid, float("inf")):
+                        c_hat[vid] = cand
+                        next_on_shortest[vid] = _GOAL_NODE
+                        heapq.heappush(heap, (cand, tie, vid))
+                        tie += 1
+            elif u != _START_NODE:
+                # Reverse edge into _START_NODE
+                if u in start_edges:
+                    cand = dist_u + float(start_edges[int(u)]["rep_cost"])
+                    if cand < c_hat.get(_START_NODE, float("inf")):
+                        c_hat[_START_NODE] = cand
+                        next_on_shortest[_START_NODE] = u
+                        heapq.heappush(heap, (cand, tie, _START_NODE))
+                        tie += 1
+                # Reverse edges through roadmap interior
+                for nbr, data in base_adj[u].items():
+                    cand = dist_u + float(data["rep_cost"])
+                    if cand < c_hat.get(nbr, float("inf")):
+                        c_hat[nbr] = cand
+                        next_on_shortest[nbr] = u
+                        heapq.heappush(heap, (cand, tie, nbr))
+                        tie += 1
 
         if _START_NODE not in c_hat:
             raise RuntimeError("No collision-free path connects q_start and q_goal in the roadmap")
@@ -268,25 +246,22 @@ class GCSGCPlanner:
         c_min = float(c_hat[_START_NODE])
         max_allowed = self.params.alpha * c_min + 1e-9
 
-        directed_edges: dict[tuple[Hashable, Hashable], dict] = {}
+        def _get_edge_data(a: Hashable, b: Hashable) -> dict:
+            if a == _START_NODE:
+                return start_edges[int(b)]
+            if b == _GOAL_NODE:
+                return goal_edges[int(a)]
+            return base_adj[a][b]
 
         # Always include the exact Dijkstra shortest path so feasibility is guaranteed even at alpha=1.0
-        shortest = nx.shortest_path(query_graph, _START_NODE, _GOAL_NODE, weight="rep_cost")
-        for a, b in zip(shortest[:-1], shortest[1:]):
-            directed_edges[(a, b)] = query_graph[a][b]
+        directed_edges: dict[tuple[Hashable, Hashable], dict] = {}
+        cur_node: Hashable = _START_NODE
+        while cur_node != _GOAL_NODE:
+            nxt_node = next_on_shortest[cur_node]
+            directed_edges[(cur_node, nxt_node)] = _get_edge_data(cur_node, nxt_node)
+            cur_node = nxt_node
 
-        # Precompute adjacency lists once for fast inner-loop sampling
-        adj: dict[Hashable, list[tuple[Hashable, float]]] = {}
-        for node in query_graph.nodes:
-            if node == _GOAL_NODE or node not in c_hat:
-                continue
-            nbrs = []
-            for nbr, data in query_graph[node].items():
-                if nbr == _START_NODE or nbr not in c_hat:
-                    continue
-                nbrs.append((nbr, float(data["rep_cost"])))
-            adj[node] = nbrs
-
+        # Sample k_paths acyclic directed paths within alpha * C_min (Eqs. 30-31)
         for _ in range(self.params.k_paths):
             path: list[Hashable] = [_START_NODE]
             visited = {_START_NODE}
@@ -295,12 +270,20 @@ class GCSGCPlanner:
 
             while curr != _GOAL_NODE:
                 candidates: list[tuple[Hashable, float, float]] = []
-                for nbr, w in adj.get(curr, ()):
+                if curr == _START_NODE:
+                    nbr_iter = ((vid, float(d["rep_cost"])) for vid, d in start_edges.items() if vid in c_hat)
+                else:
+                    nbr_list = [(nbr, float(d["rep_cost"])) for nbr, d in base_adj[curr].items() if nbr in c_hat]
+                    if curr in goal_edges:
+                        nbr_list.append((_GOAL_NODE, float(goal_edges[int(curr)]["rep_cost"])))
+                    nbr_iter = iter(nbr_list)
+
+                for nbr, w in nbr_iter:
                     if nbr in visited:
                         continue
-                    est_total = cost_so_far + w + c_hat[nbr]
-                    if est_total <= max_allowed:
+                    if cost_so_far + w + c_hat[nbr] <= max_allowed:
                         candidates.append((nbr, w, -(w + c_hat[nbr])))
+
                 if not candidates:
                     break
                 if len(candidates) == 1:
@@ -319,7 +302,7 @@ class GCSGCPlanner:
 
             if curr == _GOAL_NODE:
                 for a, b in zip(path[:-1], path[1:]):
-                    directed_edges[(a, b)] = query_graph[a][b]
+                    directed_edges[(a, b)] = _get_edge_data(a, b)
 
         return [(u, v, data) for (u, v), data in directed_edges.items()]
 
@@ -494,46 +477,36 @@ class GCSGCPlanner:
                 stats={"direct_segment": True, "pruned_vertices": 2, "pruned_edges": 1},
             )
 
-        # Build query graph with start and goal attached to their regions' vertices
+        # Attach start and goal as lightweight overlays (no full copy of roadmap.graph)
         t_pre_start = time.perf_counter()
         rep_pts = self.roadmap.rep_points
         if rep_pts is None:
             rep_pts = np.array([v.center for v in self.roadmap.vertices], dtype=float)
 
-        query_graph = self.roadmap.graph.copy()
-        query_graph.add_node(_START_NODE)
-        query_graph.add_node(_GOAL_NODE)
-
+        start_edges: dict[int, dict] = {}
         for r_idx in self._start_regions:
             reg = self.roadmap.regions[r_idx]
             for vid in self.roadmap.region_vertices.get(r_idx, ()):
                 w = max(0.0, edge_cost(q_start, rep_pts[vid], reg.p, reg.o))
-                if not query_graph.has_edge(_START_NODE, vid) or w < query_graph[_START_NODE][vid]["rep_cost"]:
-                    query_graph.add_edge(_START_NODE, vid, region_idx=r_idx, p=reg.p, o=reg.o, rep_cost=w)
+                if vid not in start_edges or w < start_edges[vid]["rep_cost"]:
+                    start_edges[vid] = dict(region_idx=r_idx, p=reg.p, o=reg.o, rep_cost=w)
 
+        goal_edges: dict[int, dict] = {}
         for r_idx in self._goal_regions:
             reg = self.roadmap.regions[r_idx]
             for vid in self.roadmap.region_vertices.get(r_idx, ()):
                 w = max(0.0, edge_cost(rep_pts[vid], q_goal, reg.p, reg.o))
-                if not query_graph.has_edge(vid, _GOAL_NODE) or w < query_graph[vid][_GOAL_NODE]["rep_cost"]:
-                    query_graph.add_edge(vid, _GOAL_NODE, region_idx=r_idx, p=reg.p, o=reg.o, rep_cost=w)
+                if vid not in goal_edges or w < goal_edges[vid]["rep_cost"]:
+                    goal_edges[vid] = dict(region_idx=r_idx, p=reg.p, o=reg.o, rep_cost=w)
 
         if self.params.preprocess:
-            directed_edges = self._preprocess_graph(query_graph, rng)
+            directed_edges = self._preprocess_graph(start_edges, goal_edges, rng)
         else:
-            directed_edges = []
-            for u, v, data in query_graph.edges(data=True):
-                if u == _START_NODE:
-                    directed_edges.append((_START_NODE, v, data))
-                elif v == _START_NODE:
-                    directed_edges.append((_START_NODE, u, data))
-                elif u == _GOAL_NODE:
-                    directed_edges.append((v, _GOAL_NODE, data))
-                elif v == _GOAL_NODE:
-                    directed_edges.append((u, _GOAL_NODE, data))
-                else:
-                    directed_edges.append((u, v, data))
-                    directed_edges.append((v, u, data))
+            directed_edges = [(_START_NODE, vid, d) for vid, d in start_edges.items()]
+            directed_edges.extend((vid, _GOAL_NODE, d) for vid, d in goal_edges.items())
+            for u, v, data in self.roadmap.graph.edges(data=True):
+                directed_edges.append((u, v, data))
+                directed_edges.append((v, u, data))
 
         preprocess_time = time.perf_counter() - t_pre_start
         t_solve_start = time.perf_counter()
@@ -541,28 +514,23 @@ class GCSGCPlanner:
         if not directed_edges:
             raise RuntimeError("Pruned graph has no directed edges connecting q_start to q_goal")
 
-        # Batch-warm caches for active vertices' linear extrema and AABBs via batch-lp
-        uncached_lin_keys: list[tuple[int, int]] = []
-        seen_lin_keys: set[tuple[int, int]] = set()
-        active_vert_ids: set[int] = set()
+        # Only compute linear extrema online for the handful of start/goal terminal edges;
+        # all roadmap interior edges already have precomputed `mccormick_bounds` offline.
+        term_lin_keys: list[tuple[int, int]] = []
+        seen_lk: set[tuple[int, int]] = set()
         for u, v, data in directed_edges:
-            r_idx = int(data["region_idx"])
-            for node in (u, v):
-                if node not in (_START_NODE, _GOAL_NODE):
-                    vid = int(node)
-                    active_vert_ids.add(vid)
-                    key = (vid, r_idx)
-                    if key not in self._lin_bound_cache and key not in seen_lin_keys:
-                        seen_lin_keys.add(key)
-                        uncached_lin_keys.append(key)
-        if active_vert_ids:
-            batch_aabbs([self.roadmap.vertices[vid].polytope for vid in active_vert_ids])
-        if uncached_lin_keys:
+            if u == _START_NODE or v == _GOAL_NODE:
+                vid = int(v) if u == _START_NODE else int(u)
+                key = (vid, int(data["region_idx"]))
+                if key not in self._lin_bound_cache and key not in seen_lk:
+                    seen_lk.add(key)
+                    term_lin_keys.append(key)
+        if term_lin_keys:
             lin_queries = [
                 (self.roadmap.vertices[vid].polytope, self.roadmap.regions[r_idx].p)
-                for vid, r_idx in uncached_lin_keys
+                for vid, r_idx in term_lin_keys
             ]
-            for key, bounds_val in zip(uncached_lin_keys, batch_linear_extrema(lin_queries)):
+            for key, bounds_val in zip(term_lin_keys, batch_linear_extrema(lin_queries)):
                 self._lin_bound_cache[key] = bounds_val
 
         # Build CVXPY perspective McCormick GCS problem (Paper Eq. 27)
@@ -594,7 +562,12 @@ class GCSGCPlanner:
 
             r_idx = int(data["region_idx"])
             reg = self.roadmap.regions[r_idx]
-            bounds = self._edge_mccormick_bounds(u, v, r_idx, q_start, q_goal)
+            if u == _START_NODE:
+                bounds = self._terminal_mccormick_bounds(q_start, int(v), r_idx)
+            elif v == _GOAL_NODE:
+                bounds = self._terminal_mccormick_bounds(q_goal, int(u), r_idx)
+            else:
+                bounds = data["mccormick_bounds"]
             edge_lookup[(u, v)] = (r_idx, bounds)
             p_mat[e_idx] = reg.p
             o_vec[e_idx] = reg.o

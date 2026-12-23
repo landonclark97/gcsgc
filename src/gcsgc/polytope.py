@@ -5,11 +5,14 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from batch_lp import Problem as BatchLPProblem, solve_batch_lp
-import cvxpy as cp
+import clarabel
 import highspy
 import numpy as np
 from scipy import sparse
 from scipy.spatial import HalfspaceIntersection
+
+_CLARABEL_SETTINGS = clarabel.DefaultSettings()
+_CLARABEL_SETTINGS.verbose = False
 
 
 def quiet_highs() -> highspy.Highs:
@@ -316,20 +319,52 @@ class Polytope:
         except Exception:
             return None
 
-    def min_distance_to(self, other: "Polytope") -> float:
-        """Exact minimum Euclidean distance between two polytopes."""
-        if not self.intersect(other, deduplicate=False).is_empty():
+    def min_distance_to_point(self, point: np.ndarray) -> float:
+        """Exact minimum Euclidean distance from a point to this polytope via direct Clarabel QP."""
+        pt = np.asarray(point, dtype=float).reshape(-1)
+        if self.contains(pt, tol=1e-8):
             return 0.0
-        q1 = cp.Variable(self.dim)
-        q2 = cp.Variable(self.dim)
-        prob = cp.Problem(
-            cp.Minimize(cp.norm2(q1 - q2)),
-            [self.A @ q1 <= self.b, other.A @ q2 <= other.b],
-        )
-        prob.solve(solver=cp.CLARABEL)
-        if prob.value is None:
+        n = self.dim
+        P = sparse.eye(n, format="csc", dtype=float)
+        q_vec = -pt
+        A_csc = sparse.csc_matrix(self.A)
+        cones = [clarabel.NonnegativeConeT(self.num_constraints)]
+        solver = clarabel.DefaultSolver(P, q_vec, A_csc, self.b, cones, _CLARABEL_SETTINGS)
+        sol = solver.solve()
+        if sol.x is None:
             return 0.0
-        return max(0.0, float(prob.value))
+        return float(np.linalg.norm(np.asarray(sol.x, dtype=float) - pt))
+
+    def max_distance_to_point(self, point: np.ndarray) -> float:
+        """Upper bound (exact in 2-D) on maximum Euclidean distance from a point to this polytope."""
+        pt = np.asarray(point, dtype=float).reshape(-1)
+        if self.dim == 2:
+            verts = self.vertices_2d()
+            if verts is not None and len(verts) > 0:
+                return float(np.max(np.linalg.norm(verts - pt[None, :], axis=1)))
+        lo, hi = self.aabb()
+        span = np.maximum(np.abs(hi - pt), np.abs(pt - lo))
+        return float(np.linalg.norm(span))
+
+    def min_distance_to(self, other: "Polytope", *, check_intersection: bool = True) -> float:
+        """Exact minimum Euclidean distance between two polytopes via direct Clarabel QP."""
+        if check_intersection and not self.intersect(other, deduplicate=False).is_empty():
+            return 0.0
+        n = self.dim
+        eye = sparse.eye(n, format="csc", dtype=float)
+        P = sparse.bmat([[eye, -eye], [-eye, eye]], format="csc")
+        q_vec = np.zeros(2 * n, dtype=float)
+        A1 = sparse.csc_matrix(self.A)
+        A2 = sparse.csc_matrix(other.A)
+        A_blk = sparse.bmat([[A1, None], [None, A2]], format="csc")
+        b_blk = np.concatenate((self.b, other.b))
+        cones = [clarabel.NonnegativeConeT(len(b_blk))]
+        solver = clarabel.DefaultSolver(P, q_vec, A_blk, b_blk, cones, _CLARABEL_SETTINGS)
+        sol = solver.solve()
+        if sol.x is None:
+            return 0.0
+        x = np.asarray(sol.x, dtype=float)
+        return float(np.linalg.norm(x[:n] - x[n:]))
 
     def max_distance_to(self, other: "Polytope") -> float:
         """Upper bound (exact in 2-D) on maximum Euclidean distance between two polytopes."""

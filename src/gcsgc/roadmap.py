@@ -18,6 +18,7 @@ from .polytope import (
     aabbs_overlap,
     batch_aabbs,
     batch_chebyshev_centers,
+    batch_linear_extrema,
     batch_shared_facet_centers,
 )
 
@@ -322,9 +323,65 @@ class GCSGCRoadmap:
                     else:
                         graph.add_edge(u, v, region_idx=r_idx, p=reg.p.copy(), o=float(reg.o), rep_cost=w)
 
+        # Step 4: Precompute offline McCormick bounds (f_min, f_max, h_min, h_max) for every roadmap edge
+        t_mc_start = time.perf_counter()
+        if vertices and graph.number_of_edges() > 0:
+            vert_polys = [v.polytope for v in vertices]
+            vert_aabbs = batch_aabbs(vert_polys)
+
+            # 4a) Linear cost extrema (min/max p_r @ q) per incident (vertex, region) pair via batch-lp
+            lin_keys: list[tuple[int, int]] = []
+            lin_queries: list[tuple[Polytope, np.ndarray]] = []
+            seen_lk: set[tuple[int, int]] = set()
+            for u, v, data in graph.edges(data=True):
+                r_idx = int(data["region_idx"])
+                p_vec = regions[r_idx].p
+                for vid in (u, v):
+                    key = (vid, r_idx)
+                    if key not in seen_lk:
+                        seen_lk.add(key)
+                        lin_keys.append(key)
+                        lin_queries.append((vert_polys[vid], p_vec))
+            lin_bounds: dict[tuple[int, int], tuple[float, float]] = dict(
+                zip(lin_keys, batch_linear_extrema(lin_queries))
+            )
+
+            # 4b) Identify overlapping vertex pairs in batch via batch-lp (their h_min is exactly 0)
+            edges_list = list(graph.edges(data=True))
+            overlap_edge_indices: list[int] = []
+            overlap_polys: list[Polytope] = []
+            for e_i, (u, v, _) in enumerate(edges_list):
+                if aabbs_overlap(vert_aabbs[u], vert_aabbs[v], tol=1e-7):
+                    overlap_edge_indices.append(e_i)
+                    overlap_polys.append(vert_polys[u].intersect(vert_polys[v], deduplicate=False))
+
+            zero_dist_edges: set[int] = set()
+            if overlap_polys:
+                for e_i, (c, _) in zip(overlap_edge_indices, batch_chebyshev_centers(overlap_polys)):
+                    if c is not None:
+                        zero_dist_edges.add(e_i)
+
+            # 4c) Exact h_min (direct Clarabel QP for disjoint edges) & h_max
+            for e_i, (u, v, data) in enumerate(edges_list):
+                r_idx = int(data["region_idx"])
+                o_e = float(data["o"])
+                pu_min, pu_max = lin_bounds[(u, r_idx)]
+                pv_min, pv_max = lin_bounds[(v, r_idx)]
+                f_min = max(0.0, 0.5 * (pu_min + pv_min) + o_e)
+                f_max = max(f_min, 0.5 * (pu_max + pv_max) + o_e)
+
+                if e_i in zero_dist_edges:
+                    h_min = 0.0
+                else:
+                    h_min = vert_polys[u].min_distance_to(vert_polys[v], check_intersection=False)
+                h_max = max(h_min, vert_polys[u].max_distance_to(vert_polys[v]))
+                data["mccormick_bounds"] = (f_min, f_max, h_min, h_max)
+        mccormick_seconds = time.perf_counter() - t_mc_start
+
         rep_points = np.array([v.center for v in vertices], dtype=float) if vertices else np.empty((0, dim), dtype=float)
         stats = {
             "build_seconds": time.perf_counter() - started,
+            "mccormick_bounds_seconds": mccormick_seconds,
             "num_collision_free_regions": len(cf_list),
             "num_cost_regions": len(cost_list),
             "num_cf_cost_regions": len(regions),
@@ -492,6 +549,7 @@ class GCSGCRoadmap:
                 "v": int(v),
                 "region_idx": int(d["region_idx"]),
                 "rep_cost": float(d["rep_cost"]),
+                "mccormick_bounds": [float(x) for x in d["mccormick_bounds"]] if "mccormick_bounds" in d else None,
             }
             for u, v, d in self.graph.edges(data=True)
         ]
@@ -551,14 +609,15 @@ class GCSGCRoadmap:
             for em in meta["edges"]:
                 r_idx = int(em["region_idx"])
                 reg = regions[r_idx]
-                graph.add_edge(
-                    int(em["u"]),
-                    int(em["v"]),
+                edge_kwargs = dict(
                     region_idx=r_idx,
                     p=reg.p.copy(),
                     o=float(reg.o),
                     rep_cost=float(em["rep_cost"]),
                 )
+                if em.get("mccormick_bounds") is not None:
+                    edge_kwargs["mccormick_bounds"] = tuple(float(x) for x in em["mccormick_bounds"])
+                graph.add_edge(int(em["u"]), int(em["v"]), **edge_kwargs)
 
             region_vertices = {int(k): [int(x) for x in v] for k, v in meta["region_vertices"].items()}
             rep_points = data["rep_points"].copy() if "rep_points" in data else None
