@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gcsgc"
 version = "0.1.0"
-description = "Graph of Convex Sets with General Costs (GCSGC) — collision-free trajectory optimization with nonconvex cost functions"
+description = 'A Python package and official codebase for the IEEE Transactions on Robotics (T-RO) paper "Plan Optimal Collision-Free Trajectories With Nonconvex Cost Functions Using Graphs of Convex Sets."'
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

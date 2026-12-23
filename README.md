@@ -1,15 +1,15 @@
 # GCSGC — Graph of Convex Sets with General Costs
 
-Python implementation of **Graph of Convex Sets with General Costs (GCSGC)** for collision-free trajectory optimization under arbitrary nonconvex configuration cost functions:
+A Python package and official codebase for the IEEE Transactions on Robotics (T-RO) paper *"Plan Optimal Collision-Free Trajectories With Nonconvex Cost Functions Using Graphs of Convex Sets."*
 
 > C. L. Clark and B. Xie, *"Plan Optimal Collision-Free Trajectories With Nonconvex Cost Functions Using Graphs of Convex Sets,"* **IEEE Transactions on Robotics**, vol. 41, pp. 5604–5623, 2025. DOI: `10.1109/TRO.2025.3610175`
 
 ## Method Overview
 
-1. **Exact ReLU linear-cost partitioning**: Approximate any nonconvex positive configuration cost $c(\mathbf{q}) > 0$ with a ReLU MLP and enumerate all exact affine-cost polytopes $\mathcal{H}_i$ via a persistent incremental HiGHS LP depth-first search with Chebyshev interior checks and witness reuse.
-2. **Collision-free linear-cost graph**: Intersect $\mathcal{H}_i$ with collision-free polytopes $\mathcal{Q}_j$ (expanding only linear-cost facets by a small $\varepsilon$ so shared-hyperplane intersections have strictly interior volume while preserving collision safety).
+1. **Exact ReLU linear-cost partitioning**: Approximate any nonconvex positive configuration cost $c(\mathbf{q}) > 0$ with a ReLU MLP and enumerate all exact affine-cost polytopes $\mathcal{H}_i$ via parallel `batch-lp` / HiGHS depth-first search with Chebyshev interior checks and witness reuse.
+2. **Collision-free linear-cost graph**: Intersect $\mathcal{H}_i$ with collision-free polytopes $\mathcal{Q}_j$ and discover exact $(n-1)$-dimensional shared-facet vertices via canonical hyperplane-bucket adjacency, precomputing tight offline McCormick edge-cost bounds for all interior edges.
 3. **Offline representative graph (SLP)**: Minimize collective edge costs over all graph vertices via trust-region sequential linear programming (Eq. 29) to obtain heuristic edge costs.
-4. **Online graph preprocessing**: Given $(\mathbf{q}_s, \mathbf{q}_g)$, compute cost-to-go with Dijkstra and sample $k$ acyclic directed paths within tolerance $\alpha \, C_{\min}$ (Eqs. 30–31) to remove cycles and high-cost branches.
+4. **Online graph preprocessing**: Given $(\mathbf{q}_s, \mathbf{q}_g)$, compute cost-to-go with zero-copy Dijkstra and sample $k$ acyclic directed paths within tolerance $\alpha \, C_{\min}$ (Eqs. 30–31) to remove cycles and high-cost branches.
 5. **McCormick-relaxed GCS**: Convexify the bilinear edge costs $\ell_e(\mathbf{q}_e, \mathbf{q}'_e) = \bigl(\tfrac{1}{2}\mathbf{p}_e^\top(\mathbf{q}_e + \mathbf{q}'_e) + o_e\bigr)\|\mathbf{q}_e - \mathbf{q}'_e\|_2$ via perspective McCormick envelopes (Eq. 27), round candidate region paths, and refine each path via Eq. (28).
 
 ## Installation
@@ -44,8 +44,8 @@ collision_free_regions = [Polytope.from_aabb(bounds)]  # or IRIS-NP polytopes
 cost_net = CostNetwork.fit(eggbox_cost, bounds=bounds, hidden_sizes=(7, 7, 7))
 cost_regions = decompose_relu_network(cost_net, bounds=bounds)
 
-# 2) Offline: build collision-free linear-cost GCS + SLP representative graph
-roadmap = GCSGCRoadmap.build(collision_free_regions, cost_regions, facet_expansion=1e-4)
+# 2) Offline: build collision-free linear-cost GCS (with offline McCormick bounds) + SLP representative graph
+roadmap = GCSGCRoadmap.build(collision_free_regions, cost_regions)
 roadmap.compute_representative_graph()
 roadmap.save("eggbox_roadmap.npz")
 
